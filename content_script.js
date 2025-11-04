@@ -353,26 +353,35 @@ async function captureTable(e) {
 }
 // parse HTML table into structured JSON
 function parseTable(table) {
+    const EXCLUDE_IN_TEXT = "option, select, script, style"; // ignore these tags when parsing
+
     let headers = [];
-    const headerRow =
-        table.querySelector("thead tr") || table.querySelector("tr");
-    if (headerRow) {
-        headers = Array.from(headerRow.querySelectorAll("th,td")).map((c) =>
-            (c.textContent || "").trim()
-        );
-    }
+const headerRow = table.querySelector("thead tr") || table.querySelector("tr");
+if (headerRow) {
+    const hClone = headerRow.cloneNode(true);
+    hClone.querySelectorAll("option, select, script, style").forEach((n) => n.remove());
+    const cells = Array.from(hClone.querySelectorAll("th,td"));
+    headers = cells.map((c) => {
+        const t = (c.textContent || "").trim();
+        return t === "" ? null : t;
+    });
+}
 
     const rows = [];
     const bodyRows = table.querySelectorAll("tbody tr");
     const trs = bodyRows.length ? bodyRows : table.querySelectorAll("tr");
     trs.forEach((tr, idx) => {
         if (idx === 0 && headers.length && tr.querySelectorAll("th").length)
-            return;
-        // skip header row if already captured
+            return; // skip header row if already captured
+
         const cells = Array.from(tr.querySelectorAll("td,th")).map((td) => {
-            const rawText = (td.textContent || "").trim();
+            // clone and strip out excluded tags so we don’t capture option/select text
+            const work = td.cloneNode(true);
+            work.querySelectorAll(EXCLUDE_IN_TEXT).forEach((n) => n.remove());
+            const rawText = (work.textContent || "").trim();
+
             // extract images
-            const imgs = Array.from(td.querySelectorAll("img"))
+            const imgs = Array.from(work.querySelectorAll("img"))
                 .map((img) => img.getAttribute("src") || "")
                 .filter(Boolean)
                 .map((src) => {
@@ -382,8 +391,10 @@ function parseTable(table) {
                         return src;
                     }
                 });
+
             // extract anchor hrefs
-            const anchorHrefs = Array.from(td.querySelectorAll("a[href]"))
+            const anchorEls = Array.from(work.querySelectorAll("a[href]"));
+            const anchorHrefs = anchorEls
                 .map((a) => a.getAttribute("href") || "")
                 .filter(Boolean)
                 .map((href) => {
@@ -393,35 +404,113 @@ function parseTable(table) {
                         return href;
                     }
                 });
+
             // extract YouTube links
             const YT_RE =
-                /https?:\/\/(?:www\.)?(?:youtube\.com\/(?:watch\?v=[\w-]+(?:&\S*)?|shorts\/[\w-]+|embed\/[\w-]+)|youtu\.be\/[\w-]+(?:\?\S*)?)/gi;
-            // matches various YouTube URL formats
+                /https?:\/\/(?:www\.)?(?:youtube\.com\/(?:watch\?v=[\w-]+(?:&\S*)?|shorts\/[\w-]+|embed\/[\w-]+)|youtu\.be\/[\w-]+(?:\?\S*)?)/gi; // matches various YouTube URL formats
             const ytFromAnchors = anchorHrefs.filter((u) =>
                 /(?:youtube\.com|youtu\.be)/i.test(u)
             );
             const ytFromText = Array.from(String(rawText).matchAll(YT_RE)).map(
                 (m) => m[0]
             );
-            // extract YouTube links from text content
             const ytLinks = Array.from(
                 new Set([...ytFromAnchors, ...ytFromText])
             );
-            // clean text by removing image alt texts and YouTube links
+
+            // 1) embedded <embed>/<object> PDFs
+            const embedPdfs = Array.from(
+                work.querySelectorAll(
+                    'embed[type="application/pdf"], object[type="application/pdf"]'
+                )
+            )
+                .map(
+                    (el) =>
+                        el.getAttribute("src") ||
+                        el.getAttribute("data") ||
+                        ""
+                )
+                .filter(Boolean)
+                .map((href) => {
+                    try {
+                        return new URL(href, location.href).href;
+                    } catch {
+                        return href;
+                    }
+                });
+
+            // anchors that *look* like docs/PDFs, even without .pdf
+            function isPdfish(href, aEl) {
+                try {
+                    const url = new URL(href, location.href);
+                    const full = url.href.toLowerCase();
+                    const path = url.pathname.toLowerCase();
+                    const qs = url.search.toLowerCase();
+
+                    // child image/alt hints (e.g., /pdf-icon-*.svg, alt contains 'pdf')
+                    const imgChild = aEl?.querySelector("img");
+                    const alt =
+                        (imgChild?.getAttribute("alt") || "").toLowerCase();
+                    const imgSrc =
+                        (imgChild?.getAttribute("src") || "").toLowerCase();
+
+                    return (
+                        // classic .pdf ending
+                        /\.pdf(?:[?#].*)?$/i.test(full) ||
+                        // common doc endpoints (your example: /CA/doc/185028?library=2025)
+                        /\/doc(ument)?\//.test(path) ||
+                        // query hints that it is a PDF or serves a PDF
+                        /(?:file|view|download|doc|document|type|mime|format)=.*pdf/.test(
+                            qs
+                        ) ||
+                        /(?:contenttype|mime)=application\/pdf/.test(qs) ||
+                        // icon/alt-based hint
+                        alt.includes("pdf") ||
+                        imgSrc.includes("pdf")
+                    );
+                } catch {
+                    return false;
+                }
+            }
+
+            const pdfFromAnchors = anchorEls
+                .filter((a) => isPdfish(a.getAttribute("href") || "", a))
+                .map((a) => {
+                    const href = a.getAttribute("href") || "";
+                    try {
+                        return new URL(href, location.href).href;
+                    } catch {
+                        return href;
+                    }
+                });
+
+            // raw text URLs that end with .pdf
+            const PDF_RE =
+                /https?:\/\/[^\s"']+\.pdf(?:[?#][^\s"']*)?/gi;
+            const pdfFromText = Array.from(
+                String(rawText).matchAll(PDF_RE)
+            ).map((m) => m[0]);
+
+            const pdfLinks = Array.from(
+                new Set([...embedPdfs, ...pdfFromAnchors, ...pdfFromText])
+            );
+
+            // clean text by removing image alt texts and YouTube links (and PDF links)
             const cleanedText = String(rawText)
                 .replace(YT_RE, "")
+                .replace(PDF_RE, "")
                 .replace(/\s{2,}/g, " ")
                 .trim();
+
             // assemble parts
             const parts = [];
-            if (imgs[0] || ytLinks.length > 0) {
+            if (imgs[0] || ytLinks.length > 0 || pdfLinks.length > 0) {
                 if (cleanedText) parts.push({ type: "text", val: cleanedText });
                 imgs.forEach((src) => parts.push({ type: "image", src }));
                 ytLinks.forEach((src) => parts.push({ type: "video", src }));
+                pdfLinks.forEach((src) => parts.push({ type: "pdf", src })); 
             }
-            // else{
 
-            // }
             if (parts.length) {
                 console.log("parts are:", parts);
                 return parts;
@@ -429,8 +518,10 @@ function parseTable(table) {
             console.log("cleaned text is:", cleanedText);
             return cleanedText;
         });
+
         if (cells.length) rows.push(cells);
     });
+
     return {
         headers,
         rows,
@@ -438,6 +529,8 @@ function parseTable(table) {
         capturedAt: new Date().toISOString(),
     };
 }
+
+
 // request injection data from Next.js via background
 function requestInjectFromNext() {
     if (!currentEmail) {
