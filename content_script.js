@@ -7,6 +7,12 @@ const MIN_KEY = "tableBridge_minimized";
 const minStore = chrome.storage?.session || chrome.storage.local;
 let toolbarMinimized = false;
 
+// "armed" mode so it doesn't capture every single call
+let apiCaptureArmed = false;
+const TB_PAGE_HOOK_ID = "tbPageNetworkHookScript";
+const TB_PAGE_CHANNEL = "table-bridge";
+const NEXT_BASE = "http://localhost:3000"; // keep aligned with background.js
+
 async function loadMinState() {
     try {
         const got = await minStore.get(MIN_KEY);
@@ -29,6 +35,9 @@ async function setMinState(next) {
     chrome.runtime.sendMessage({ type: "EMAIL_GET" }, (resp) => {
         currentEmail = resp?.email || "";
         restoreSaved();
+
+        // listen for page -> content script network captures
+        window.addEventListener("message", onWindowMessage, false);
 
         renderToolbar();
     });
@@ -193,9 +202,12 @@ function renderToolbar() {
     controls.style.gap = "8px";
     controls.style.flexWrap = "wrap";
 
+    const apiLabel = apiCaptureArmed ? "Armed (waiting…)" : "Arm API Capture";
+
     controls.innerHTML = `
   <button id="tbPickBtn"   style="background:#2563eb;border:0;color:#fff;padding:6px 10px;border-radius:6px;cursor:pointer">Pick Table → Next.js</button>
   <button id="tbInjectBtn" style="background:#2563eb;border:0;color:#fff;padding:6px 10px;border-radius:6px;cursor:pointer">Inject from Next.js</button>
+  <button id="tbArmApiBtn" style="background:#2563eb;border:0;color:#fff;padding:6px 10px;border-radius:6px;cursor:pointer">${apiLabel}</button>
   <button id="tbExportBtn" style="background:#2563eb;border:0;color:#fff;padding:6px 10px;border-radius:6px;cursor:pointer">Download JSON</button>
   <span id="tbEmailEdit" title="Change email" style="font-size:12px;opacity:.8;text-decoration:underline;cursor:pointer">(${currentEmail})</span>
 `;
@@ -223,6 +235,9 @@ function renderToolbar() {
         .getElementById("tbInjectBtn")
         .addEventListener("click", requestInjectFromNext);
     document
+        .getElementById("tbArmApiBtn")
+        .addEventListener("click", armApiCaptureOnce);
+    document
         .getElementById("tbExportBtn")
         .addEventListener("click", exportLocalJSON);
     document.getElementById("tbEmailEdit").addEventListener("click", () => {
@@ -242,8 +257,11 @@ function setStatus(msg) {
 // update status with saved table counts
 function updateStatusWithCounts() {
     const base = currentEmail ? `Email: ${currentEmail}` : "Email: (not set)";
+    const armed = apiCaptureArmed ? " — API capture: ARMED" : "";
     setStatus(
-        savedTables.length ? `${base} — Saved: ${savedTables.length}` : base
+        savedTables.length
+            ? `${base} — Saved: ${savedTables.length}${armed}`
+            : `${base}${armed}`
     );
 }
 // load saved tables from storage
@@ -338,9 +356,12 @@ async function captureTable(e) {
                         : `Send failed: ${resp?.error || "unknown"}`
                 );
                 if (resp?.ok) {
-                    window.open(
-                        "http://localhost:3000/web/playground/table-reader",
-                        "_blank"
+                    chrome.runtime.sendMessage(
+                        {
+                            type: "OPEN_TABLE_READER_TAB",
+                            url: "http://localhost:3000/web/playground/table-reader",
+                        },
+                        () => {}
                     );
                 }
             }
@@ -356,16 +377,16 @@ function parseTable(table) {
     const EXCLUDE_IN_TEXT = "option, select, script, style"; // ignore these tags when parsing
 
     let headers = [];
-const headerRow = table.querySelector("thead tr") || table.querySelector("tr");
-if (headerRow) {
-    const hClone = headerRow.cloneNode(true);
-    hClone.querySelectorAll("option, select, script, style").forEach((n) => n.remove());
-    const cells = Array.from(hClone.querySelectorAll("th,td"));
-    headers = cells.map((c) => {
-        const t = (c.textContent || "").trim();
-        return t === "" ? null : t;
-    });
-}
+    const headerRow = table.querySelector("thead tr") || table.querySelector("tr");
+    if (headerRow) {
+        const hClone = headerRow.cloneNode(true);
+        hClone.querySelectorAll("option, select, script, style").forEach((n) => n.remove());
+        const cells = Array.from(hClone.querySelectorAll("th,td"));
+        headers = cells.map((c) => {
+            const t = (c.textContent || "").trim();
+            return t === "" ? null : t;
+        });
+    }
 
     const rows = [];
     const bodyRows = table.querySelectorAll("tbody tr");
@@ -485,11 +506,10 @@ if (headerRow) {
                 });
 
             // raw text URLs that end with .pdf
-            const PDF_RE =
-                /https?:\/\/[^\s"']+\.pdf(?:[?#][^\s"']*)?/gi;
-            const pdfFromText = Array.from(
-                String(rawText).matchAll(PDF_RE)
-            ).map((m) => m[0]);
+            const PDF_RE = /https?:\/\/[^\s"']+\.pdf(?:[?#][^\s"']*)?/gi;
+            const pdfFromText = Array.from(String(rawText).matchAll(PDF_RE)).map(
+                (m) => m[0]
+            );
 
             const pdfLinks = Array.from(
                 new Set([...embedPdfs, ...pdfFromAnchors, ...pdfFromText])
@@ -508,7 +528,7 @@ if (headerRow) {
                 if (cleanedText) parts.push({ type: "text", val: cleanedText });
                 imgs.forEach((src) => parts.push({ type: "image", src }));
                 ytLinks.forEach((src) => parts.push({ type: "video", src }));
-                pdfLinks.forEach((src) => parts.push({ type: "pdf", src })); 
+                pdfLinks.forEach((src) => parts.push({ type: "pdf", src }));
             }
 
             if (parts.length) {
@@ -530,7 +550,6 @@ if (headerRow) {
     };
 }
 
-
 // request injection data from Next.js via background
 function requestInjectFromNext() {
     if (!currentEmail) {
@@ -540,9 +559,7 @@ function requestInjectFromNext() {
     setStatus("Fetching from Next.js…");
     chrome.runtime.sendMessage({ type: "FETCH_AND_INJECT" }, (resp) => {
         setStatus(
-            resp?.ok
-                ? "Injected ✅"
-                : `Inject failed: ${resp?.error || "unknown"}`
+            resp?.ok ? "Injected ✅" : `Inject failed: ${resp?.error || "unknown"}`
         );
     });
 }
@@ -565,6 +582,264 @@ function exportLocalJSON() {
     setTimeout(() => URL.revokeObjectURL(url), 3000); // cleanup
     setStatus(`Downloaded (${savedTables.length})`);
 }
+
+// arm capture for the NEXT JSON GET only, then auto-open tab and disarm
+function armApiCaptureOnce() {
+    if (!currentEmail) {
+        renderToolbar();
+        return;
+    }
+
+    // install hook once
+    injectPageNetworkHook();
+
+    apiCaptureArmed = true;
+    renderToolbar();
+    updateStatusWithCounts();
+    setStatus("Armed. Now use the filter; next JSON GET will be captured.");
+}
+
+// inject script into page context (not extension isolated world)
+function injectPageNetworkHook() {
+    try {
+        // CSP-safe injection: ask background to inject into MAIN world
+        chrome.runtime.sendMessage({ type: "INJECT_MAIN_NET_HOOK" }, (resp) => {
+            if (!resp?.ok) {
+                setStatus(`Hook install failed: ${resp?.error || "unknown"}`);
+            }
+        });
+
+        if (document.getElementById(TB_PAGE_HOOK_ID)) return;
+        const marker = document.createElement("div");
+        marker.id = TB_PAGE_HOOK_ID;
+        marker.style.display = "none";
+        (document.documentElement || document.body).appendChild(marker);
+    } catch {
+        console.log("Error injecting page network hook");
+    }
+}
+
+// receive network captures from injected script
+function onWindowMessage(ev) {
+    try {
+        if (ev.source !== window) return;
+        const d = ev?.data;
+        if (!d || d.channel !== TB_PAGE_CHANNEL) return;
+        if (d.type !== "TB_NET_CAPTURE") return;
+
+        // only act when armed (so it doesn't collect every request)
+        if (!apiCaptureArmed) return;
+
+        const apiUrl = String(d.url || "");
+        const apiMethod = String(d.method || "GET").toUpperCase();
+        const apiStatus = Number(d.status || 0);
+        const json = d.json;
+
+        if (!apiUrl) return;
+
+        // disarm immediately (first match wins)
+        apiCaptureArmed = false;
+
+        // convert JSON -> table (NOW with URL/media parsing like parseTable)
+        const table = jsonToTable(json);
+
+        const item = {
+            headers: table.headers,
+            rows: table.rows,
+            url: apiUrl, // store the API URL in url so your existing viewer can filter on it if needed
+            capturedAt: new Date().toISOString(),
+            email: currentEmail,
+            source: "network",
+            pageUrl: location.href,
+            apiUrl,
+            apiMethod,
+            apiStatus,
+        };
+
+        //save locally
+        savedTables.push(item);
+        persistSaved();
+        renderToolbar();
+        updateStatusWithCounts();
+        setStatus(`Captured ${apiMethod} ${apiStatus}. Sending…`);
+
+        // send to background to forward to Next.js
+        chrome.runtime.sendMessage(
+            { type: "API_CAPTURED", payload: item },
+            (resp) => {
+                if (resp?.ok) {
+                    setStatus("Captured and sent. Opening table reader…");
+                    chrome.runtime.sendMessage(
+                        {
+                            type: "OPEN_TABLE_READER_TAB",
+                            url: "http://localhost:3000/web/playground/table-reader",
+                        },
+                        () => {}
+                    );
+                } else {
+                    setStatus(`API send failed: ${resp?.error || "unknown"}`);
+                }
+            }
+        );
+    } catch {
+        console.log("Error handling window message")
+    }
+}
+
+// for API values, do the same kind of URL/media parsing you do in parseTable()
+function parseApiValueLikeTable(val) {
+    // Non-strings fall back to stringify logic in jsonToTable().
+    if (typeof val !== "string") return val;
+
+    const rawText = String(val || "").trim();
+    if (!rawText) return "";
+
+    // same-ish URL normalizer behavior as table parsing (absolute URLs where possible)
+    function toAbsMaybe(s) {
+        try {
+            // if it’s already absolute, URL() keeps it; if it’s relative, it becomes absolute
+            return new URL(s, location.href).href;
+        } catch {
+            return s;
+        }
+    }
+
+    // URLs inside raw text (not perfect, but good enough)
+    const URL_RE = /https?:\/\/[^\s"']+/gi;
+
+    // YouTube links
+    const YT_RE =
+        /https?:\/\/(?:www\.)?(?:youtube\.com\/(?:watch\?v=[\w-]+(?:&\S*)?|shorts\/[\w-]+|embed\/[\w-]+)|youtu\.be\/[\w-]+(?:\?\S*)?)/gi;
+
+    // PDF URLs (classic)
+    const PDF_RE = /https?:\/\/[^\s"']+\.pdf(?:[?#][^\s"']*)?/gi;
+
+    // basic image URL detector
+    const IMG_RE =
+        /https?:\/\/[^\s"']+\.(?:png|jpg|jpeg|gif|webp|svg)(?:[?#][^\s"']*)?/gi;
+
+    // “pdf-ish” endpoints, similar intent as your isPdfish() in parseTable
+    function isPdfishUrlString(s) {
+        try {
+            const u = new URL(s, location.href);
+            const full = u.href.toLowerCase();
+            const path = u.pathname.toLowerCase();
+            const qs = u.search.toLowerCase();
+
+            return (
+                /\.pdf(?:[?#].*)?$/i.test(full) ||
+                /\/doc(ument)?\//.test(path) ||
+                /\/doc\/\d+/.test(path) ||
+                /(?:file|view|download|doc|document|type|mime|format)=.*pdf/.test(qs) ||
+                /(?:contenttype|mime)=application\/pdf/.test(qs)
+            );
+        } catch {
+            return false;
+        }
+    }
+
+    // collect explicit URLs found in text
+    const urlsInText = Array.from(rawText.matchAll(URL_RE)).map((m) => m[0]);
+
+    // collect media links
+    const ytLinks = Array.from(new Set(Array.from(rawText.matchAll(YT_RE)).map((m) => m[0]))).map(toAbsMaybe);
+
+    const pdfClassic = Array.from(new Set(Array.from(rawText.matchAll(PDF_RE)).map((m) => m[0]))).map(toAbsMaybe);
+
+    // also treat any generic URLs that are pdf-ish (doc endpoints) as PDFs
+    const pdfish = urlsInText.filter((u) => isPdfishUrlString(u)).map(toAbsMaybe);
+
+    const pdfLinks = Array.from(new Set([...pdfClassic, ...pdfish]));
+
+    const imgLinks = Array.from(new Set(Array.from(rawText.matchAll(IMG_RE)).map((m) => m[0]))).map(toAbsMaybe);
+
+    // if the entire value is a single URL, normalize it even if it isn't media
+    let normalizedStandalone = rawText;
+    if (/^(https?:\/\/|\/)/i.test(rawText) && !/\s/.test(rawText)) {
+        normalizedStandalone = toAbsMaybe(rawText);
+    }
+
+    // cleaned text matches your table behavior: remove media links from displayed text
+    const cleanedText = String(normalizedStandalone)
+        .replace(YT_RE, "")
+        .replace(PDF_RE, "")
+        .replace(IMG_RE, "")
+        .replace(/\s{2,}/g, " ")
+        .trim();
+
+    // assemble parts exactly like parseTable() does (text + media)
+    const parts = [];
+    if (imgLinks.length > 0 || ytLinks.length > 0 || pdfLinks.length > 0) {
+        if (cleanedText) parts.push({ type: "text", val: cleanedText });
+        imgLinks.forEach((src) => parts.push({ type: "image", src }));
+        ytLinks.forEach((src) => parts.push({ type: "video", src }));
+        pdfLinks.forEach((src) => parts.push({ type: "pdf", src }));
+        return parts;
+    }
+
+    // otherwise just return the cleaned/normalized string
+    return cleanedText;
+}
+
+// convert JSON into table-like headers/rows
+function jsonToTable(input) {
+    function firstArrayFromObject(obj) {
+        try {
+            if (!obj || typeof obj !== "object") return null;
+            for (const k of Object.keys(obj)) {
+                const v = obj[k];
+                if (Array.isArray(v) && v.length) return v;
+            }
+        } catch {}
+        return null;
+    }
+
+    function toCell(v) {
+        if (v == null) return "";
+
+        // strings get table-like parsing (url normalization + yt/pdf/img parts)
+        if (typeof v === "string") {
+            return parseApiValueLikeTable(v);
+        }
+
+        if (typeof v === "object") {
+            try {
+                return JSON.stringify(v);
+            } catch {
+                return String(v);
+            }
+        }
+        return String(v);
+    }
+
+    if (Array.isArray(input)) {
+        if (input.length === 0) return { headers: [], rows: [] };
+
+        if (input.every((x) => x && typeof x === "object" && !Array.isArray(x))) {
+            const keySet = new Set();
+            input.forEach((row) => Object.keys(row).forEach((k) => keySet.add(k)));
+            const headers = Array.from(keySet);
+            const rows = input.map((row) => headers.map((h) => toCell(row[h])));
+            return { headers, rows };
+        }
+
+        const headers = ["value"];
+        const rows = input.map((v) => [toCell(v)]);
+        return { headers, rows };
+    }
+
+    if (input && typeof input === "object") {
+        const arr = firstArrayFromObject(input);
+        if (Array.isArray(arr)) return jsonToTable(arr);
+
+        const headers = Object.keys(input);
+        const rows = [headers.map((h) => toCell(input[h]))];
+        return { headers, rows };
+    }
+
+    return { headers: ["value"], rows: [[toCell(input)]] };
+}
+
 // listen for updates from background ( email changes, injection data)
 chrome.runtime.onMessage.addListener((msg, _sender, _sendResponse) => {
     if (msg?.type === "EMAIL_UPDATED") {
@@ -604,7 +879,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, _sendResponse) => {
                 const tr = document.createElement("tr");
                 row.forEach((c) => {
                     const td = document.createElement("td");
-                    td.textContent = String(c);
+                    if (Array.isArray(c)) {
+                        try {
+                            td.textContent = JSON.stringify(c);
+                        } catch {
+                            td.textContent = String(c);
+                        }
+                    } else {
+                        td.textContent = String(c);
+                    }
+
                     td.style.border = "1px solid #eee";
                     td.style.padding = "4px";
                     tr.appendChild(td);
